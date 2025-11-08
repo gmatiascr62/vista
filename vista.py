@@ -1,10 +1,253 @@
 import json
-from typing import Any, Callable, Dict, List
-from dataclasses import dataclass
+import os
+import uuid
+import contextvars
+import base64
+import hashlib
+from typing import Any, Callable, Dict, List, Optional, Union
+from dataclasses import dataclass, field
 from urllib.parse import parse_qs
 import uvicorn
 import asyncio
 import inspect
+import textwrap
+from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
+from itsdangerous import TimestampSigner, BadSignature
+
+
+# ============================================
+# ⚙️ Configuración
+# ============================================
+
+# Cargar variables de entorno desde .env (opcional, para desarrollo local)
+load_dotenv()
+
+class Config:
+    """
+    Sistema de configuración que prioriza Replit Secrets sobre .env
+    
+    Orden de prioridad:
+    1. Replit Secrets (variables de entorno del sistema)
+    2. Archivo .env (desarrollo local)
+    3. Clave generada aleatoriamente (desarrollo, se pierde al reiniciar)
+    """
+    
+    # Clave secreta para sesiones (cookies encriptadas)
+    # En Replit: Usa SESSION_SECRET de Secrets
+    # En local: Define SESSION_SECRET en .env o se generará automáticamente
+    _session_secret_env = os.getenv("SESSION_SECRET")
+    
+    if _session_secret_env:
+        SESSION_SECRET: str = _session_secret_env
+        _secret_source = "environment"
+    else:
+        # Generar clave criptográficamente segura si no hay secret configurado
+        import secrets
+        SESSION_SECRET: str = secrets.token_urlsafe(32)
+        _secret_source = "auto-generated"
+    
+    # Puerto del servidor
+    PORT: int = int(os.getenv("PORT", "5000"))
+    
+    # Host del servidor
+    HOST: str = os.getenv("HOST", "0.0.0.0")
+    
+    @classmethod
+    def validate(cls):
+        """Valida que la configuración sea segura para producción"""
+        if cls._secret_source == "auto-generated":
+            print("⚠️  ADVERTENCIA: Usando SESSION_SECRET auto-generado.")
+            print("⚠️  Las sesiones se perderán al reiniciar el servidor.")
+            print("⚠️  Define SESSION_SECRET en Replit Secrets para producción.")
+        else:
+            print(f"✅ SESSION_SECRET cargado desde {cls._secret_source}")
+        return cls
+
+
+# Validar configuración al importar
+Config.validate()
+
+
+# ============================================
+# 🍪 Sistema de Cookies Encriptadas (Sin Starlette)
+# ============================================
+
+class SecureCookieManager:
+    """
+    Maneja cookies encriptadas usando Fernet (encriptación real).
+    Reemplaza SessionMiddleware de Starlette sin dependencias pesadas.
+    """
+    
+    def __init__(self, secret_key: str, cookie_name: str = "vista_session", max_age: int = 2592000):
+        """
+        Args:
+            secret_key: Clave secreta para encriptar cookies
+            cookie_name: Nombre de la cookie
+            max_age: Tiempo de vida de la cookie en segundos (default: 30 días)
+        """
+        # Fernet requiere una clave de 32 bytes en base64
+        # Derivamos la clave desde secret_key usando SHA256
+        key_bytes = hashlib.sha256(secret_key.encode()).digest()
+        fernet_key = base64.urlsafe_b64encode(key_bytes)
+        
+        self.fernet = Fernet(fernet_key)
+        self.signer = TimestampSigner(secret_key)
+        self.cookie_name = cookie_name
+        self.max_age = max_age
+    
+    def load_session(self, cookies: Dict[str, str]) -> dict:
+        """
+        Carga y desencripta la sesión desde las cookies.
+        
+        Args:
+            cookies: Diccionario de cookies del request
+            
+        Returns:
+            Diccionario con los datos de sesión (vacío si no existe o es inválido)
+        """
+        cookie_value = cookies.get(self.cookie_name)
+        if not cookie_value:
+            return {}
+        
+        try:
+            # Primero verificar la firma y timestamp
+            unsigned = self.signer.unsign(cookie_value, max_age=self.max_age)
+            
+            # Luego desencriptar el payload
+            decrypted = self.fernet.decrypt(unsigned.encode())
+            
+            # Deserializar JSON
+            session_data = json.loads(decrypted.decode())
+            return session_data if isinstance(session_data, dict) else {}
+        except (BadSignature, InvalidToken, Exception):
+            # Cookie inválida, corrupta, expirada o manipulada
+            return {}
+    
+    def save_session(self, session_data: dict) -> str:
+        """
+        Encripta y serializa los datos de sesión en un string para cookie.
+        
+        Args:
+            session_data: Diccionario con los datos a guardar
+            
+        Returns:
+            String encriptado y firmado listo para Set-Cookie
+        """
+        if not session_data:
+            return ""
+        
+        # Serializar a JSON
+        json_data = json.dumps(session_data)
+        
+        # Encriptar con Fernet
+        encrypted = self.fernet.encrypt(json_data.encode())
+        
+        # Firmar con timestamp para expiración
+        signed = self.signer.sign(encrypted.decode())
+        
+        return signed.decode() if isinstance(signed, bytes) else signed
+    
+    def create_cookie_header(self, session_data: dict, path: str = "/") -> str:
+        """
+        Crea el header Set-Cookie completo.
+        
+        Args:
+            session_data: Datos a guardar en la cookie
+            path: Path de la cookie
+            
+        Returns:
+            String del header Set-Cookie
+        """
+        cookie_value = self.save_session(session_data)
+        if not cookie_value:
+            # Borrar cookie si no hay datos
+            return f"{self.cookie_name}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Lax"
+        
+        # Crear cookie con los datos encriptados y firmados
+        return (
+            f"{self.cookie_name}={cookie_value}; "
+            f"Path={path}; "
+            f"Max-Age={self.max_age}; "
+            f"HttpOnly; "
+            f"SameSite=Lax"
+        )
+
+
+# Instancia global del manejador de cookies
+_cookie_manager = SecureCookieManager(secret_key=Config.SESSION_SECRET)
+
+
+# ============================================
+# 🍪 Storage con Cookies Encriptadas
+# ============================================
+
+# ContextVar para trackear el request actual
+_request_contextvar: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar('request', default=None)
+
+
+class ReadOnlyDict(dict):
+    """Diccionario de solo lectura que lanza error al intentar modificar"""
+    def __init__(self, data, reason=""):
+        super().__init__(data)
+        self._reason = reason
+    
+    def __setitem__(self, key, value):
+        raise RuntimeError(f"No se puede modificar este diccionario: {self._reason}")
+    
+    def __delitem__(self, key):
+        raise RuntimeError(f"No se puede modificar este diccionario: {self._reason}")
+
+
+class Storage:
+    """
+    Sistema de almacenamiento similar a NiceGUI.
+    
+    Proporciona:
+    - storage.navegador: Cookies encriptadas compartidas entre todas las pestañas
+    """
+    
+    def __init__(self):
+        pass
+    
+    @property
+    def navegador(self) -> Union[ReadOnlyDict, dict]:
+        """
+        Almacenamiento en cookies encriptadas del navegador.
+        
+        - Los datos se comparten entre todas las pestañas del mismo navegador
+        - Solo se puede modificar antes de enviar la respuesta al cliente
+        - Almacenamiento pequeño (4KB máximo por limitación de cookies)
+        - Los datos se encriptan automáticamente usando SESSION_SECRET
+        
+        Ejemplo:
+            @app.get("/")
+            def index(req):
+                # Leer datos
+                contador = req.storage.navegador.get("contador", 0)
+                
+                # Modificar datos (solo antes de devolver Response)
+                req.storage.navegador["contador"] = contador + 1
+                
+                return Response(body=f"Visitas: {contador + 1}")
+        """
+        request = _request_contextvar.get()
+        if request is None:
+            raise RuntimeError('storage.navegador solo puede usarse dentro de una petición HTTP')
+        
+        # Si ya se envió la respuesta, retornar read-only
+        if hasattr(request, 'state') and getattr(request.state, 'responded', False):
+            return ReadOnlyDict(
+                request.session,
+                "la respuesta ya fue enviada al navegador, no se pueden hacer más modificaciones"
+            )
+        
+        # Retornar sesión modificable
+        return request.session
+
+
+# Instancia global de storage
+storage = Storage()
 
 
 # ============================================
@@ -51,63 +294,158 @@ html = HtmlBuilder()
 
 
 # ============================================
+# 🎨 Layout Helpers (Pico CSS)
+# ============================================
+
+def Container(*children, tag="div", class_="", **attrs):
+    """
+    Crea un contenedor centrado con márgenes (Pico CSS).
+    
+    Ejemplo:
+        Container(
+            h1("Mi App"),
+            p("Contenido centrado")
+        )
+    """
+    classes = "container"
+    if class_:
+        classes += f" {class_}"
+    return Tag(tag, *children, **{**attrs, "class": classes})
+
+
+def Grid(*children, tag="div", class_="", **attrs):
+    """
+    Crea un grid responsive (Pico CSS).
+    Las columnas se ajustan automáticamente según el número de hijos.
+    
+    Ejemplo:
+        Grid(
+            article("Columna 1"),
+            article("Columna 2"),
+            article("Columna 3")
+        )
+    """
+    classes = "grid"
+    if class_:
+        classes += f" {class_}"
+    return Tag(tag, *children, **{**attrs, "class": classes})
+
+
+def Col(*children, tag="article", class_="", **attrs):
+    """
+    Crea una columna (típicamente dentro de un Grid).
+    
+    Ejemplo:
+        Grid(
+            Col(h3("Título"), p("Contenido")),
+            Col(h3("Otro"), p("Más contenido"))
+        )
+    """
+    if class_:
+        return Tag(tag, *children, **{**attrs, "class": class_})
+    return Tag(tag, *children, **attrs)
+
+
+def Row(*children, tag="div", class_="", **attrs):
+    """
+    Alias de Grid para mayor claridad semántica.
+    """
+    return Grid(*children, tag=tag, class_=class_, **attrs)
+
+
+# ============================================
 # 🧠 Decorador para scripts Brython
 # ============================================
 
+_current_app_instance = None
+
 def client_script(func: Callable):
     """
-    Convierte una función Python en un <script type='text/python'> autocontenido.
-    Asume que la función usa 'from browser import ...' dentro de su cuerpo,
-    O lo inyecta automáticamente si no está.
+    Convierte una función Python normal en un <script type='text/python'> de Brython.
+    Inyecta automáticamente la función obtener() para comunicación con el backend.
+    Detecta y registra callbacks del backend automáticamente.
     """
     source = inspect.getsource(func)
+
+    # Quitar indentación común
     lines = source.splitlines()
-    
-    # Eliminar la línea 'def nombre(...):'
+    base_indent = len(lines[0]) - len(lines[0].lstrip())
+    clean_lines = [line[base_indent:] for line in lines]
+
+    # Sacar la definición 'def script():'
     body_lines = []
-    for line in lines[1:]:
-        if line.strip().startswith("def ") or line.strip() == "":
-            continue
-        body_lines.append(line)
+    started = False
+    for line in clean_lines:
+        if started:
+            body_lines.append(line)
+        elif line.strip().startswith("def "):
+            started = True
+    body = "\n".join(body_lines)
     
-    # Calcular indentación mínima para dedentar bien
-    non_empty = [line for line in body_lines if line.strip()]
-    if non_empty:
-        base_indent = len(non_empty[0]) - len(non_empty[0].lstrip())
-        body_lines = [line[base_indent:] if line else line for line in body_lines]
+    # Dedent para eliminar indentación común del cuerpo
+    body = textwrap.dedent(body)
     
-    body = "\n".join(body_lines).strip()
+    # Obtener el frame del caller para acceder a las funciones definidas
+    frame = inspect.currentframe().f_back
+    local_vars = frame.f_locals
+    
+    # Detectar callbacks (funciones definidas en el scope local)
+    callback_mapping = {}
+    if _current_app_instance:
+        for name, obj in local_vars.items():
+            # Solo registrar funciones reales, no clases, objetos Tag, etc.
+            if (callable(obj) and 
+                not name.startswith('_') and 
+                name != func.__name__ and
+                hasattr(obj, '__name__') and
+                not isinstance(obj, type) and
+                not isinstance(obj, Tag)):
+                # Registrar el callback en la app
+                callback_id = _current_app_instance.register_callback(obj)
+                callback_mapping[name] = callback_id
+    
+    # Generar el mapping de callbacks como código JavaScript
+    callback_map_code = "callback_map = " + json.dumps(callback_mapping) + "\n\n"
+    
+    obtener_function = """from browser import ajax
+import json
 
-    # Asegurar que tenga los imports comunes (opcional, pero útil)
-    if "from browser import" not in body and "import browser" not in body:
-        body = "from browser import document, html\n" + body
+def obtener(valor, callback=None):
+    def on_complete(req):
+        if req.status == 200:
+            respuesta = json.loads(req.text)
+            return respuesta.get('valor_recibido')
+        else:
+            print(f"❌ Error: {req.status}")
+            return None
+    
+    def on_error(req):
+        print(f"❌ Error de conexión")
+        return None
+    
+    req = ajax.ajax()
+    req.bind('complete', on_complete)
+    req.bind('error', on_error)
+    req.open('POST', '/api/obtener', True)
+    req.set_header('Content-Type', 'application/json')
+    
+    callback_id = None
+    if callback:
+        # Si callback es un string, buscarlo en callback_map
+        if isinstance(callback, str) and callback in callback_map:
+            callback_id = callback_map[callback]
+        # Si callback es una función, obtener su nombre
+        elif hasattr(callback, '__name__') and callback.__name__ in callback_map:
+            callback_id = callback_map[callback.__name__]
+    
+    data = json.dumps({"valor": valor, "callback_id": callback_id})
+    req.send(data)
 
-    return html.script(body, type="text/python")
+"""
+    
+    full_script = callback_map_code + obtener_function + body
 
-
-#def client_script(func: Callable):
-#    """
-#    Convierte una función Python normal en un <script type='text/python'> de Brython.
-#    """
-#    source = inspect.getsource(func)
-
-#    # Quitar indentación común
-#    lines = source.splitlines()
-#    base_indent = len(lines[0]) - len(lines[0].lstrip())
-#    clean_lines = [line[base_indent:] for line in lines]
-
-#    # Sacar la definición 'def script():'
-#    body_lines = []
-#    started = False
-#    for line in clean_lines:
-#        if started:
-#            body_lines.append(line)
-#        elif line.strip().startswith("def "):
-#            started = True
-#    body = "\n".join(body_lines)
-#    funcion = " from browser import document def  hola(): print('entro a la funcion')"
-
-#    return html.script(body, type="text/python")
+    return html.script(full_script, type="text/python")
 
 
 # ===============================
@@ -121,6 +459,8 @@ class Request:
     headers: Dict[str, str]
     query_params: Dict[str, List[str]]
     body: bytes
+    session: dict = field(default_factory=dict)
+    state: Any = None
     
     @property
     def json(self) -> Dict[str, Any]:
@@ -134,13 +474,18 @@ class Request:
     @property
     def text(self) -> str:
         return self.body.decode() if self.body else ""
+    
+    @property
+    def storage(self) -> Storage:
+        """Acceso al sistema de storage desde el request"""
+        return storage
 
 
 @dataclass
 class Response:
     status: int = 200
     body: Any = None
-    headers: Dict[str, str] = None
+    headers: Optional[Dict[str, str]] = None
     
     def __post_init__(self):
         if self.headers is None:
@@ -151,10 +496,47 @@ class Response:
 # ⚙️ Vista ASGI Framework
 # ===============================
 
-class Vista:
+class SimpleState:
+    """Clase simple para trackear estado del request"""
     def __init__(self):
+        self.responded = False
+
+
+class Vista:
+    def __init__(self, secret_key: Optional[str] = None):
+        global _current_app_instance
         self.routes = {}
         self.middleware = []
+        self.callbacks = {}
+        _current_app_instance = self
+        self._register_internal_routes()
+
+    def _register_internal_routes(self):
+        def _internal_obtener(req):
+            data = req.json
+            valor = data.get("valor")
+            callback_id = data.get("callback_id")
+            
+            print(f"🔵 Valor recibido desde Brython: {valor}")
+            print(f"🔵 Tipo de dato: {type(valor)}")
+            
+            if callback_id and callback_id in self.callbacks:
+                callback = self.callbacks[callback_id]
+                print(f"🟢 Ejecutando callback: {callback.__name__}")
+                callback(valor)
+            
+            return Response(body={
+                "success": True,
+                "mensaje": f"Valor {valor} recibido correctamente",
+                "valor_recibido": valor
+            })
+        
+        self.routes[("POST", "/api/obtener")] = _internal_obtener
+    
+    def register_callback(self, func: Callable) -> str:
+        callback_id = f"{func.__name__}_{id(func)}"
+        self.callbacks[callback_id] = func
+        return callback_id
 
     def route(self, path: str, method: str = "GET"):
         def decorator(handler: Callable):
@@ -171,6 +553,39 @@ class Vista:
         self.middleware.append(middleware)
 
     async def __call__(self, scope, receive, send):
+        """
+        ASGI app principal
+        """
+        if scope["type"] == "http":
+            await self.asgi_app(scope, receive, send)
+        else:
+            # Para websockets u otros tipos
+            await send({
+                "type": "http.response.start",
+                "status": 404,
+                "headers": [[b"content-type", b"text/plain"]],
+            })
+            await send({
+                "type": "http.response.body",
+                "body": b"Not supported",
+            })
+    
+    def _parse_cookies(self, headers: Dict[str, str]) -> Dict[str, str]:
+        """Parsea cookies del header Cookie"""
+        cookie_header = headers.get("cookie", "")
+        cookies = {}
+        if cookie_header:
+            for cookie in cookie_header.split(";"):
+                cookie = cookie.strip()
+                if "=" in cookie:
+                    key, value = cookie.split("=", 1)
+                    cookies[key] = value
+        return cookies
+    
+    async def asgi_app(self, scope, receive, send):
+        """
+        ASGI app interno que maneja requests con cookies propias
+        """
         assert scope["type"] == "http"
 
         method = scope["method"]
@@ -187,25 +602,53 @@ class Vista:
                 if not message.get("more_body"):
                     break
 
-        request = Request(method, path, headers, query_params, body_bytes)
+        # Parsear cookies y cargar sesión
+        cookies = self._parse_cookies(headers)
+        session_data = _cookie_manager.load_session(cookies)
+        
+        # Crear ID de sesión si no existe
+        if 'id' not in session_data:
+            session_data['id'] = str(uuid.uuid4())
+        
+        # Crear state para trackear si se respondió
+        state = SimpleState()
+        
+        request = Request(
+            method=method,
+            path=path,
+            headers=headers,
+            query_params=query_params,
+            body=body_bytes,
+            session=session_data,
+            state=state
+        )
+        
+        # Setear request en ContextVar para que storage.navegador funcione
+        token = _request_contextvar.set(request)
+        
+        try:
+            # Middleware personalizados
+            for mw in self.middleware:
+                result = await mw(request) if asyncio.iscoroutinefunction(mw) else mw(request)
+                if isinstance(result, Response):
+                    state.responded = True
+                    return await self._send(send, result)
+                elif isinstance(result, Request):
+                    request = result
 
-        # Middleware
-        for mw in self.middleware:
-            result = await mw(request) if asyncio.iscoroutinefunction(mw) else mw(request)
-            if isinstance(result, Response):
-                return await self._send(send, result)
-            elif isinstance(result, Request):
-                request = result
+            # Handler
+            handler = self.routes.get((method, path))
+            if handler:
+                result = await handler(request) if asyncio.iscoroutinefunction(handler) else handler(request)
+                response = result if isinstance(result, Response) else Response(body=result)
+            else:
+                response = Response(404, {"error": "Not Found"})
 
-        # Handler
-        handler = self.routes.get((method, path))
-        if handler:
-            result = await handler(request) if asyncio.iscoroutinefunction(handler) else handler(request)
-            response = result if isinstance(result, Response) else Response(body=result)
-        else:
-            response = Response(404, {"error": "Not Found"})
-
-        await self._send(send, response)
+            state.responded = True
+            await self._send(send, response)
+        finally:
+            # Limpiar ContextVar para evitar leaks entre requests
+            _request_contextvar.reset(token)
 
     async def _send(self, send, response: Response):
         body = response.body
@@ -240,10 +683,21 @@ class Vista:
         else:
             body_bytes = str(body).encode()
 
+        # Obtener request del ContextVar para acceder a la sesión
+        request = _request_contextvar.get()
+        
+        # Preparar headers de la respuesta
+        response_headers = list(response.headers.items())
+        
+        # Agregar cookie de sesión si hay un request (y por tanto sesión)
+        if request is not None and hasattr(request, 'session'):
+            cookie_header = _cookie_manager.create_cookie_header(request.session)
+            response_headers.append(("set-cookie", cookie_header))
+        
         await send({
             "type": "http.response.start",
             "status": response.status,
-            "headers": [(k.encode(), v.encode()) for k, v in response.headers.items()],
+            "headers": [(k.encode(), v.encode()) for k, v in response_headers],
         })
         await send({
             "type": "http.response.body",
@@ -259,66 +713,77 @@ app = Vista()
 
 @app.get("/")
 def index(req):
-    page = html.main()
-
-    titulo = html.h1("Hola mundo con @client_script 🚀", id="titulo")
-    boton = html.button("Sumar", id="boton")
-    salida = html.p("Esperando saludo...", id="mensaje")
-    numero = html.p("1", id="numero")
-    otro = html.div(id="contenedor")  # <--- cambié a <div> para que pueda contener los labels
-
+    # 🍪 Usar storage.navegador para persistir datos en cookies encriptadas
+    # Contador de visitas persistente entre recargas
+    visitas = req.storage.navegador.get("visitas", 0)
+    print(type(visitas))
+    req.storage.navegador["visitas"] = visitas
+    print(req.storage.navegador)
+    
+    # Callback del backend
+    def sumar(valor):
+        print(f"🟢 Ejecutando sumar() en el backend con valor: {valor}")
+        resultado = valor + 100
+        print(f"🟢 Resultado: {resultado}")
+        return resultado
+    
+    # Script Brython con interactividad
     @client_script
     def script():
         from browser import document, html
-    
-        def hola():
-            print('entro a la funcion')
-    
-        def al_apretar(ev):
-            document["mensaje"].text = "¡Hola desde un script decorado! 🐍"
-            valor = int(document["numero"].text)
-            hola()
-            document["numero"].text = str(valor + 1)
-            document["titulo"].text = "juju"
-    
-            contenedor = document["contenedor"]
-            for i in range(6):
-                label = html.LABEL(f"Label {i+1}")
-                contenedor <= label
-                contenedor <= html.BR()
-    
-        document["boton"].bind("click", al_apretar)
         
+        class Estado:
+            contador = 0
+        
+        def al_sumar(ev):
+            valores = int(document["numero"].text)
+            obtener(valores, "sumar")
+            document["numero"].text = str(valores + 1)
+        
+        def agregar_label(ev):
+            Estado.contador += 1
+            contenedor = document["contenedor"]
+            nueva_label = html.P(f"Item dinámico #{Estado.contador}")
+            nueva_label.attrs["class"] = "secondary"
+            contenedor <= nueva_label
+        
+        document["btn-sumar"].bind("click", al_sumar)
+        document["btn-agregar"].bind("click", agregar_label)
     
-    #@client_script
-#    def script():
-#        from browser import document, html
-#        
-#        def al_apretar(ev):
-#            # Cambiar textos existentes
-#            document["mensaje"].text = "¡Hola desde un script decorado! 🐍"
-#            valor = int(document["numero"].text)
-#            hola()
-#            document["numero"].text = str(valor + 1)
-#            document["titulo"].text = "juju"
-#        
-#            # Agregar nuevos labels dinámicamente
-#            contenedor = document["contenedor"]
-#            for i in range(6):
-#                label = html.LABEL(f"Label {i+1}")
-#                contenedor <= label
-#                contenedor <= html.BR()  # salto de línea
-#        
-#        document["boton"].bind("click", al_apretar)
-#        
-
-    page <= titulo
-    page <= boton
-    page <= salida
-    page <= numero
-    page <= otro
+    # Layout usando helpers con sintaxis <= (más plana y legible)
+    page = Container(tag="main")
+    page <= html.h1("Vista Framework 🚀")
+    
+    # Badge con contador de visitas (usando storage.navegador)
+    badge = html.div(
+        f"🍪 Visitas: {visitas}",
+        style="text-align: center; padding: 0.5rem; background: var(--primary); color: white; border-radius: 5px; margin-bottom: 1rem;"
+    )
+    page <= badge
+    
+    # Columna 1: Contador
+    col1 = Col()
+    col1 <= html.h3("Contador", id="titulo")
+    col1 <= html.p("1", id="numero", style="font-size: 2em; font-weight: bold;")
+    col1 <= html.button("Sumar +1", id="btn-sumar")
+    
+    # Columna 2: Lista Dinámica
+    col2 = Col()
+    col2 <= html.h3("Lista Dinámica")
+    
+    contenedor = html.div(id="contenedor")
+    contenedor <= html.p("Haz click para agregar items:", class_="secondary")
+    col2 <= contenedor
+    col2 <= html.button("Agregar Item", id="btn-agregar", class_="outline")
+    
+    # Grid con las columnas
+    grid = Grid()
+    grid <= col1
+    grid <= col2
+    
+    page <= grid
     page <= script
 
     return Response(body=page)
 if __name__ == "__main__":
-    uvicorn.run("vista:app", port=8000, reload=True)
+    uvicorn.run("vista:app", port=5000, reload=True)
